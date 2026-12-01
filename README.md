@@ -1,14 +1,14 @@
 # Albert
 
-> A local AI assistant and proof of concept for **speculative retrieval**:
+> A local AI assistant exploring **speculative retrieval** with agentic tool use:
 > using a lightweight planning step to predict what external context an LLM will need and retrieve it before the main generation step.
+
 
 Albert is a personal AI system built around local LLM inference
 with llama.cpp. It combines conversational AI with optional
 retrieval from a personal knowledge base and the web.
 
-The project also serves as a proof of concept for **speculative retrieval**:
-where a lightweight model predicts which sources of context will be useful for a request and retrieves them before the main reasoning model begins generation.
+The Normal and Advanced pipelines use a lightweight planning step to predict which context will help and retrieve it before answer generation. Advanced mode also lets the model call retrieval tools in an agent loop.
 
 The goal is to reduce the latency introduced by retrieval while preserving
 the benefits of tool-augmented generation.
@@ -46,18 +46,22 @@ https://github.com/user-attachments/assets/15d56572-3b63-46e9-aa93-aca2dd95fc2b
                           │   Local LLM    │
                           └────────────────┘
 ```
-The chat API, browser UI, retrieval models, and llama.cpp have independent lifecycles. The API starts without a running llama.cpp server and reports model availability through `/health`; chat requests return `503` until the configured model endpoint is available. The Normal pipeline's planner uses the same model endpoint. The voice proxy sends transcripts to the chat API through the Fast pipeline.
+The chat API, browser UI, retrieval models, and llama.cpp have independent lifecycles. The API starts without a running llama.cpp server and reports model availability through `/health`; chat requests return `503` until the configured model endpoint is available. The planner and agent loop use the configured model endpoint. The voice proxy sends transcripts to the chat API through the Fast pipeline.
+
+## Chat pipelines
+
+Requests to `POST /v1/chat/completions` accept a `pipeline` value. The default is `normal`.
+
+- **Normal** runs the planner to select diary and web searches, adds retrieved context to the prompt, then requests an answer from the model.
+- **Fast** skips planning and retrieval and disables model thinking. Voice requests use this pipeline.
+- **Advanced** runs the same speculative retrieval as Normal, then gives the model a bounded tool-calling loop. The model can call `search_diary` and `web_search`, use their results in later turns, and continue until it produces a final answer. The limits are configurable in `backend/manager/config.json`; the checked-in defaults allow four tool rounds, three calls per round, and two concurrent calls.
 
 ## Speculative Retrieval
 
 The core idea is to perform retrieval speculatively, before the main
 generation model begins answering.
 
-Instead of the main model spending valuable inference time deciding on how to call tools,
-a lightweight planner call is made to predict what context is likely
-to be needed and performs retrieval before generation starts. If the planner prompt exceeds the configured
-`max_planner_prompt_length`, planning and retrieval are skipped and the request
-goes directly to the main model with thinking enabled.
+For Normal and Advanced requests, a lightweight planner call selects the diary and web queries that are likely to help and decides whether additional model reasoning is needed. If the planner prompt exceeds the configured `max_planner_prompt_length`, planning and retrieval are skipped. Advanced mode can still use its tool loop after this limit is reached.
 
 Retrieved content is then embedded into the main model's context before generation begins.
 
@@ -73,7 +77,7 @@ This repository represents a working personal system with components at differen
 ## What it does
 
 - Exposes an OpenAI-compatible `POST /v1/chat/completions` endpoint with streamed responses.
-- Offers **Normal** and **Fast** chat pipelines. Normal uses the planner and can retrieve diary or web context. Fast bypasses the planner and retrieval and disables model thinking.
+- Offers Normal, Fast, and Advanced chat pipelines; see [Chat pipelines](#chat-pipelines) for how they differ.
 - Lets a planner decide whether a request needs diary context, web context, and/or additional model reasoning.
 - Retrieves relevant diary entries from a SQLite database and FAISS index, with metadata summaries, person profiles, and reranking.
 - Searches with Brave Search when `BRAVE_API_KEY` is configured, or falls back to Firecrawl Search when it is not. Albert fetches page content locally through fastCRW, then chunks and reranks it for model context.
@@ -125,7 +129,7 @@ The backend and browser UI can start without llama.cpp. Diary embedder and reran
 
 1. Python and the dependencies required by the modules you enable.
 2. A compatible llama.cpp build with `llama-server` and the configured Qwen 3.6 35B A3B model and chat template.
-3. Diary runtime artifacts expected by `backend/diary/memory_retriever.py`: `LJDB_FR.db`, `memory.index`, `memory_mapping.json`, the embedding model available locally, and any profiles used by your data.
+3. Diary runtime artifacts expected by `backend/diary/memory_retriever.py`: an existing `LJDB_FR.db` SQLite database with an `entries` table (`id`, `entry_date`, and `text`), `memory.index`, `memory_mapping.json`, the embedding model available locally, and any profiles used by your data.
 4. At least one web search API key and a running fastCRW service. Set `BRAVE_API_KEY` to use Brave Search; when it is absent, Albert uses Firecrawl Search and needs `FIRECRAWL_API_KEY`. Keys can also be set in `backend/manager/config.json` under `web.brave_api_key` and `web.firecrawl_api_key`; environment variables take precedence. The fastCRW endpoint defaults to `http://127.0.0.1:3001` and can be changed with `FASTCRW_URL`. If neither key is configured, planner requests requiring web retrieval will return no web results.
 5. For voice only: the realtime STT service and the Supertonic 3 model/voice assets. Download the assets into the `backend/audio/tts/` folder; the configured model directory is `backend/audio/tts/assets/`.
 
@@ -179,7 +183,7 @@ The voice service reads its STT, chat, TTS, and port settings from `backend/mana
 
 ## Chat API
 
-The main endpoint is `POST /v1/chat/completions`. It accepts an OpenAI-style `messages` array and supports `pipeline: "normal"` or `pipeline: "fast"`. The default is normal. Responses are streamed as server-sent events.
+The main endpoint is `POST /v1/chat/completions`. It accepts an OpenAI-style `messages` array and supports `pipeline: "normal"`, `"fast"`, or `"advanced"`. The default is normal. Responses are streamed as server-sent events when `stream` is true.
 
 Example:
 
@@ -200,32 +204,14 @@ The browser app stores conversations and its selected pipeline/system prompt in 
 
 ## Diary data preparation
 
-The scripts under `backend/diary/` are offline maintenance tools as well as part of runtime retrieval. Preserve the input and generated data formats when modifying them. The database, index, and embedding scripts use paths relative to their package directory. The available metadata and embedding preparation commands are:
+Diary preparation assumes that `backend/diary/LJDB_FR.db` already exists and contains an `entries` table with `id`, `entry_date`, and `text` columns. The repository includes metadata extraction and FAISS embedding/index generation; it does not include a parser that imports diary text into SQLite. The scripts use paths relative to their package directory. Run the available preparation commands with:
 
 ```bash
 python3 -m backend.diary.metadata   # extract structured metadata for entries
 python3 -m backend.diary.embeddings # create FAISS index and vector mapping
 ```
 
-Metadata extraction needs the source database and a running compatible local model. Embedding generation needs the required embedding/FAISS packages and local embedding model. The source `LJDB.md` and generated diary artifacts are not included in this checkout.
-
-### `LJDB.md` entry format
-
-The parser starts a new entry only when it finds a standalone line containing a date in **day/month/year** order, followed by a colon. For example, use `01/02/2025 :` for 1 February 2025. The regular expression permits whitespace before the colon and trailing whitespace, but requires the date itself to be `DD/MM/YYYY`. Do not use `#` headings or `YYYY-MM-DD` dates: those lines will not delimit entries. All text after one date line belongs to that entry until the next date line. Blank lines are fine, and lines made only of underscores may be used as visual separators.
-
-```markdown
-01/02/2025 :
-
-Today I started a new project. This is the first diary entry.
-I can use multiple paragraphs.
-
-____________________
-02/02/2025 :
-
-Today I continued working on the project.
-```
-
-Use valid calendar dates. Entries should be in chronological order.
+Metadata extraction reads the existing SQLite database and requires a running compatible local model. Embedding generation reads the entries and metadata from that database and needs the required embedding/FAISS packages and local embedding model. The database and generated diary artifacts are not included in this checkout.
 
 ## Voice protocol
 
@@ -233,7 +219,7 @@ The browser sends mono PCM16 little-endian audio frames and JSON control message
 
 ## Development and verification
 
-The current checkout does not contain a `tests/` directory. Files named `tester.py` are manual diagnostic programs, not an automated test suite.
+The current checkout does not include an automated test suite.
 
 ## License
 
