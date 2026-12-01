@@ -2,15 +2,18 @@
 
 import asyncio
 import json
+import copy
+import importlib
 
 import httpx
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response, StreamingResponse
 
-from launcher import load_config, manager
-from create_context import create_context
-from backend.manager.request_context import prepare_model_request
+from .launcher import load_config, manager
+from .create_context import create_context
+from .request_context import prepare_model_request
+from .agent_loop import run_agent_loop
 
 
 
@@ -330,6 +333,9 @@ class PipelineConfig:
     max_diary_queries: int
     max_web_queries: int
     max_planner_prompt_length: int
+    max_tool_rounds: int = 4
+    max_tool_calls_per_round: int = 3
+    max_concurrent_tools: int = 2
 
 
 NORMAL_PIPELINE = PipelineConfig(
@@ -344,9 +350,15 @@ FAST_PIPELINE = PipelineConfig(
 )
 
 
+ADVANCED_PIPELINE = PipelineConfig(
+    planner_prompt=PLANNER_PROMPT,
+    **config["pipelines"]["advanced"],
+)
+
 PIPELINES = {
     "normal": NORMAL_PIPELINE,
     "fast": FAST_PIPELINE,
+    "advanced": ADVANCED_PIPELINE,
 }
 
 
@@ -390,12 +402,34 @@ def send_status(send_event, stage, state="started", detail=None):
 ################################################################################
 
 app = FastAPI()
+STARTUP_COMPONENTS = {
+    "web_reranker": {"state": "not_started", "error": None},
+}
 
 
 @app.on_event("startup")
-async def check_model_api():
-    print("[Proxy] Checking configured model API...")
-    await asyncio.to_thread(manager.ensure)
+async def initialize_local_retrieval():
+    """Start the diary embedder/reranker independently of the LLM server."""
+    from backend.diary.prompt_builder import initialize_retriever
+
+    await asyncio.to_thread(initialize_retriever)
+    try:
+        await asyncio.to_thread(
+            importlib.import_module,
+            "backend.web.search.chunk_reranker",
+        )
+    except Exception as exc:
+        STARTUP_COMPONENTS["web_reranker"] = {
+            "state": "unavailable",
+            "error": str(exc),
+        }
+        print(f"[Albert] Web reranker is unavailable: {exc}")
+    else:
+        STARTUP_COMPONENTS["web_reranker"] = {
+            "state": "ready",
+            "error": None,
+        }
+        print("[Albert] Web reranker is ready.")
 
 
 ################################################################################
@@ -555,10 +589,112 @@ async def stream_completion(body, pipeline):
             )
 
             ###################################################################
-            # Connect to the configured OpenAI-compatible model API
+            # Advanced mode: run native tool calls before returning the answer
             ###################################################################
 
             client = httpx.AsyncClient(timeout=None)
+
+            if pipeline.type == "advanced":
+
+                if need_reasoning:
+                    thinking_event = {
+                        "type": "status",
+                        "stage": "thinking",
+                        "state": "started",
+                    }
+                    yield (f"data: {json.dumps(thinking_event)}\n\n").encode()
+
+                # Keep forwarding status events while the agent loop is running.
+                # Previously, events were only drained after run_agent_loop returned,
+                # so tool progress arrived too late to be useful.
+
+                async def send_agent_event(event):
+                    await queue.put(event)
+
+                agent_task = asyncio.create_task(
+                    run_agent_loop(
+                        body,
+                        client,
+                        model_url=MODEL_URL,
+                        on_event=send_agent_event,
+                        max_tool_rounds=pipeline.max_tool_rounds,
+                        max_tool_calls_per_round=pipeline.max_tool_calls_per_round,
+                        max_concurrent_tools=pipeline.max_concurrent_tools,
+                    )
+                )
+
+                while not agent_task.done():
+                    try:
+                        queued_event = await asyncio.wait_for(queue.get(), timeout=0.1)
+                    except asyncio.TimeoutError:
+                        continue
+
+                    if queued_event.get("type") == "status":
+                        yield (f"data: {json.dumps(queued_event, ensure_ascii=False)}\n\n").encode()
+
+                # Propagate any agent error, then flush events emitted just before
+                # the task completed. The callback above uses queue.put directly,
+                # so no thread-safe scheduling race can lose the final event.
+
+                result = await agent_task
+                while not queue.empty():
+                    queued_event = queue.get_nowait()
+                    if queued_event.get("type") == "status":
+                        yield (f"data: {json.dumps(queued_event, ensure_ascii=False)}\n\n").encode()
+
+                # Agent turns are buffered so intermediate tool-call messages
+                # never leak to the chat UI. Replay the final answer as valid
+                # OpenAI-compatible SSE chunks once the loop is complete.
+
+                choice = result.get("choices", [{}])[0]
+                message = choice.get("message", {})
+                content = message.get("content") or ""
+                response_id = result.get("id", "chatcmpl-advanced")
+                created = result.get("created", 0)
+                model_name = result.get("model", config["model"]["name"])
+
+                yield ("data: " + json.dumps({
+                    "id": response_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                }, ensure_ascii=False) + "\n\n").encode()
+
+                if isinstance(content, str) and content:
+                    # Moderate-sized chunks keep the frontend renderer responsive.
+                    for offset in range(0, len(content), 96):
+                        delta = content[offset:offset + 96]
+                        chunk_payload = {
+                            "id": response_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
+                        }
+                        yield ("data: " + json.dumps(chunk_payload, ensure_ascii=False) + "\n\n").encode()
+
+                finish_payload = {
+                    "id": response_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason", "stop")}],
+                }
+                yield ("data: " + json.dumps(finish_payload) + "\n\n").encode()
+                yield b"data: [DONE]\n\n"
+
+                completed_event = {
+                    "type": "status",
+                    "stage": "generating",
+                    "state": "completed",
+                }
+                yield (f"data: {json.dumps(completed_event)}\n\n").encode()
+                return
+
+            ###################################################################
+            # Connect to the configured OpenAI-compatible model API
+            ###################################################################
 
             request = client.build_request(
                 "POST",
@@ -674,6 +810,23 @@ async def stream_completion(body, pipeline):
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
 
+    if not await asyncio.to_thread(manager.ensure):
+        return Response(
+            content=json.dumps({
+                "error": {
+                    "message": (
+                        "The configured model server is unavailable. "
+                        "Albert is running; start a model on "
+                        f"{MODEL_URL} to send chat requests."
+                    ),
+                    "type": "model_unavailable",
+                }
+            }).encode("utf-8"),
+            status_code=503,
+            media_type="application/json",
+            headers={"Retry-After": "5"},
+        )
+
     body = await request.json()
 
     ###########################################################################
@@ -725,6 +878,25 @@ async def chat(request: Request):
     )
 
     ###########################################################################
+    # Advanced mode: native OpenAI tool-calling loop (non-streaming response)
+    ###########################################################################
+
+    if pipeline.type == "advanced":
+        async with httpx.AsyncClient(timeout=None) as client:
+            result = await run_agent_loop(
+                body,
+                client,
+                model_url=MODEL_URL,
+                max_tool_rounds=pipeline.max_tool_rounds,
+                max_tool_calls_per_round=pipeline.max_tool_calls_per_round,
+                max_concurrent_tools=pipeline.max_concurrent_tools,
+            )
+        return Response(
+            content=json.dumps(result, ensure_ascii=False).encode("utf-8"),
+            media_type="application/json",
+        )
+
+    ###########################################################################
     # Forward
     ###########################################################################
 
@@ -757,15 +929,19 @@ def models():
 @app.get("/health")
 async def health():
 
-    try:
-        await asyncio.to_thread(manager.ensure)
-        running = manager.running()
-    except RuntimeError:
-        running = None
+    model_available = await asyncio.to_thread(manager.ensure)
+    from backend.diary.prompt_builder import retrieval_status
 
     return {
         "proxy": "ok",
-        "running": running,
+        "status": "ok",
+        "model": {
+            "available": model_available,
+            "name": manager.running(),
+            "url": MODEL_URL,
+        },
+        "diary_retrieval": retrieval_status(),
+        "startup_components": STARTUP_COMPONENTS,
     }
 
 

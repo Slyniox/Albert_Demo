@@ -17,6 +17,7 @@ Assumes a compatible model server is running on:
 """
 
 import json
+import os
 import requests
 import re
 from pathlib import Path
@@ -27,7 +28,8 @@ with CONFIG_FILE.open("r", encoding="utf-8") as config_file:
 
 model_config = config["model"]
 planner_config = config["planner"]
-MODEL_SERVER = f"{model_config['base_url'].rstrip('/')}/v1/chat/completions"
+MODEL_BASE_URL = os.environ.get("ALBERT_MODEL_URL", model_config["base_url"]).rstrip("/")
+MODEL_SERVER = f"{MODEL_BASE_URL}/v1/chat/completions"
 
 PLANNER_RESPONSE_SCHEMA = {
     "type": "object",
@@ -100,8 +102,6 @@ def planner(user_query: str, prompt: str) -> dict:
     response.raise_for_status()
 
     resp = response.json()
-
-    #print(json.dumps(resp, indent=2))
 
     content = resp["choices"][0]["message"]["content"]
 

@@ -1,14 +1,5 @@
 import json
-import sys
-from pathlib import Path
-
-sys.path.append(str(Path(__file__).resolve().parents[2] / "Diary"))
-from prompt_builder import build_memory_context
-
-
-
-from backend.manager.Retrieval_planner import planner
-from build_websearch_context import build_websearch_context
+from .Retrieval_planner import planner
 
 
 def create_context(messages, pipeline, send_event=None):
@@ -92,7 +83,7 @@ def create_context(messages, pipeline, send_event=None):
         return None
 
 
-    # Find the two most recent user queries before the current one
+    # Find the most recent user query before the current one
     def get_previous_user_query(messages):
         for message in reversed(messages[:-1]):
             if message.get("role") == "user":
@@ -113,7 +104,7 @@ def create_context(messages, pipeline, send_event=None):
         Latest assistant answer: {latest_answer},
 
 
-        Previous user queries: {previous_user_query}"""
+        Previous user query: {previous_user_query}"""
     else:
         prompt = current_query
 
@@ -160,6 +151,10 @@ def create_context(messages, pipeline, send_event=None):
         print("ENTERING MEMORY_CONTEXT")
 
         try:
+            # Keep local diary data, FAISS, and reranker assets out of API
+            # startup. They are loaded only when a request needs diary search.
+            from backend.diary.prompt_builder import build_memory_context
+
             memory_context = build_memory_context(
                 diary_queries,
                 pipeline.top_k,
@@ -183,6 +178,11 @@ def create_context(messages, pipeline, send_event=None):
         print("ENTERING WEBSEARCH_CONTEXT")
 
         try:
+            # Web scraping and reranking dependencies are optional until a
+            # request actually requires web context.
+
+            from .build_websearch_context import build_websearch_context
+
             web_context = build_websearch_context(
                 web_queries,
                 current_query

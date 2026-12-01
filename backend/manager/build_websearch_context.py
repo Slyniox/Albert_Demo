@@ -1,22 +1,10 @@
 # web_context.py
 
-import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
-
-sys.path.append(str(Path(__file__).resolve().parents[1] / "web" / "firecrawl"))
-
-
-
-from API import search_firecrawl, scrape_urls
-from web_fetcher import fetch_readable
-from chunking import process_web_pages
-from chunk_reranker import rerank
 
 ###############################################################################
 
 MAX_QUERY_URLS = 6
-MAX_CHUNKS = 12
 MAX_SEARCH_WORKERS = 3
 MAX_FETCH_WORKERS = 18
 
@@ -87,8 +75,28 @@ def build_websearch_context(search_queries, original_query):
     if not search_queries:
         return ""
 
+    # Keep optional web and model-backed reranking dependencies out of normal
+    # API startup. Import them only if this request actually needs web search.
+
+    from backend.web.search.API import (
+        BRAVE_API_KEY,
+        search_brave,
+        search_firecrawl,
+    )
+    from backend.web.search.web_fetcher import fetch_readable
+    from backend.web.search.chunking import process_web_pages
+    from backend.web.search.chunk_reranker import rerank
+
+    if BRAVE_API_KEY:
+        search_function = search_brave
+        search_provider = "Brave"
+    else:
+        search_function = search_firecrawl
+        search_provider = "Firecrawl"
+
     # Start all searches together. As each one returns, start fetching its URLs
     # immediately so page downloads overlap with the searches still in flight.
+
     urls = []
     url_order = {}
     fetch_futures = {}
@@ -98,7 +106,7 @@ def build_websearch_context(search_queries, original_query):
     with ThreadPoolExecutor(max_workers=search_workers) as search_pool, \
             ThreadPoolExecutor(max_workers=MAX_FETCH_WORKERS) as fetch_pool:
         search_futures = {
-            search_pool.submit(search_firecrawl, query, MAX_QUERY_URLS): (index, query)
+            search_pool.submit(search_function, query, MAX_QUERY_URLS): (index, query)
             for index, query in enumerate(search_queries)
         }
 
@@ -108,7 +116,7 @@ def build_websearch_context(search_queries, original_query):
             try:
                 results = search_future.result()
             except Exception as e:
-                print(f"FireCrawl failed for '{query}': {e}")
+                print(f"{search_provider} search failed for '{query}': {e}")
                 continue
 
             for result_index, url in enumerate(results):

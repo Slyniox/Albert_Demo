@@ -1,11 +1,10 @@
 {
   "model": {
     "name": "qwen3.6-35b-a3b",
-    "llama_dir": "LLAMA_DIR",
     "base_url": "http://127.0.0.1:8081"
   },
   "chat_proxy": {
-    "host": "0.0.0.0",
+    "host": "127.0.0.1",
     "client_host": "127.0.0.1",
     "port": 9000
   },
@@ -15,6 +14,18 @@
     "timeout_seconds": 120
   },
   "pipelines": {
+    "advanced": {
+      "type": "advanced",
+      "top_k": 30,
+      "max_full_entries": 5,
+      "max_summaries": 3,
+      "max_diary_queries": 3,
+      "max_web_queries": 3,
+      "max_planner_prompt_length": 50000,
+      "max_tool_rounds": 4,
+      "max_tool_calls_per_round": 3,
+      "max_concurrent_tools": 2
+    },
     "normal": {
       "type": "normal",
       "top_k": 30,
@@ -35,8 +46,8 @@
     }
   },
   "web": {
-    "searxng_url": "http://localhost:8080",
-    "firecrawl_api_key": "MY_KEY"
+    "firecrawl_api_key": "FIRECRAWL_KEY",
+    "brave_api_key": "BRAVE_KEY"
   },
   "voice": {
     "host": "0.0.0.0",

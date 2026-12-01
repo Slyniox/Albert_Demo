@@ -57,7 +57,7 @@ from pathlib import Path
 import aiohttp
 import websockets
 
-from run_tts import SupertonicTTS
+from .run_tts import SupertonicTTS
 CONFIG_FILE = Path(__file__).resolve().parents[1] / "manager" / "config.json"
 with CONFIG_FILE.open("r", encoding="utf-8") as config_file:
     config = json.load(config_file)
@@ -65,7 +65,7 @@ with CONFIG_FILE.open("r", encoding="utf-8") as config_file:
 voice_config = config["voice"]
 tts_config = voice_config["tts"]
 
-from tts_stream import (
+from .tts_stream import (
     stream_albert_to_tts as stream_albert_to_tts,
 )
 
@@ -938,18 +938,6 @@ async def synthesize_supertonic_async(text: str) -> bytes:
     return await asyncio.to_thread(
         synthesize_supertonic,
         text,
-    )
-
-
-async def stream_albert_to_tts(
-    websocket,
-    albert_session,
-):
-    await stream_albert_to_tts(
-        websocket,
-        albert_session,
-        synthesize_async=synthesize_supertonic_async,
-        send_json=send_json,
     )
 
 ###############################################################################

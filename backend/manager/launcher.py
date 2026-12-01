@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
 
 import json
+import os
 from pathlib import Path
 
-from backend.manager.model_connection import ModelConnection
+from .model_connection import ModelConnection
 
 CONFIG_FILE = Path(__file__).parent / "config.json"
 
 
 def load_config():
 
-    with open(CONFIG_FILE, "r") as f:
-        return json.load(f)
+    with CONFIG_FILE.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    config["model"]["base_url"] = os.environ.get(
+        "ALBERT_MODEL_URL",
+        config["model"]["base_url"],
+    )
+    config["model"]["name"] = os.environ.get(
+        "ALBERT_MODEL_NAME",
+        config["model"]["name"],
+    )
+    return config
 
 
 config = load_config()
